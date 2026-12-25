@@ -1,4 +1,5 @@
-// Read-only access to a user's primary Google Calendar through the connector gateway.
+// Read-only access to a user's primary Google Calendar, with the app's own OAuth client
+// (src/lib/google-oauth.server.ts). The stored connection key is the user's refresh token.
 // Events are only read (GET); the only other requests create and stop the push channel
 // that tells us when the calendar changed. Nothing is created or changed in the calendar,
 // and no event content, time or ID is ever stored or logged.
@@ -6,15 +7,8 @@ import { createHash, randomBytes, randomUUID, timingSafeEqual } from "node:crypt
 
 import type { SupabaseClient } from "@supabase/supabase-js";
 
-import {
-  AppUserDisconnectError,
-  appUserConnectionKeyUnknown,
-  appUserReconnectRequired,
-  callAsAppUser,
-  disconnectAppUser,
-} from "@/integrations/lovable/appUserConnector";
 import type { Database } from "@/integrations/supabase/types";
-import { parseTrustedOrigins, PREVIEW_ORIGIN, trustedAppOrigin } from "@/lib/app-origin";
+import { appOriginFor } from "@/lib/app-origin";
 import {
   deleteConnectionKeyForUser,
   getConnectionForUser,
@@ -22,6 +16,13 @@ import {
   markReconnectRequired,
 } from "@/lib/appUserConnections.server";
 import { decryptConnectionKey } from "@/lib/connectionKeyCrypto.server";
+import {
+  forgetGoogleAccessToken,
+  GOOGLE_CALENDAR_SCOPE,
+  GoogleAuthError,
+  googleAccessToken,
+  revokeGoogleToken,
+} from "@/lib/google-oauth.server";
 import {
   busyEvents,
   conflictingBlockIds,
@@ -38,9 +39,15 @@ import { safeTimeZone } from "@/lib/recurrence";
 
 export type { GoogleEvent };
 
-export const GATEWAY_BASE_URL = "https://connector-gateway.lovable.dev";
-export const GOOGLE_CALENDAR_ID = "google_calendar";
-export const GOOGLE_CALENDAR_SCOPES = ["https://www.googleapis.com/auth/calendar.events.readonly"];
+const GOOGLE_API = "https://www.googleapis.com";
+// SHARED DATABASE: other variants of the app use the same Supabase project. This variant
+// keeps its Google connection under its own connector_id and its push channels in
+// google_calendar_channels_by_app with APP_NAME, so it never touches the Vercel variant's
+// connection ("google_calendar") or its channel (google_calendar_channels). See migration 0013.
+export const GOOGLE_CALENDAR_ID = "google_calendar_railway";
+export const APP_NAME = "railway";
+const CHANNELS = "google_calendar_channels_by_app";
+export const GOOGLE_CALENDAR_SCOPES = [GOOGLE_CALENDAR_SCOPE];
 
 /** "busy" means Google kept asking us to slow down, even after retrying. */
 export type GoogleState = "connected" | "disconnected" | "reconnect" | "busy" | "error";
@@ -62,6 +69,13 @@ async function admin() {
   return supabaseAdmin;
 }
 
+/** One authorized request to the Google API, with a fresh access token. */
+async function send(refreshToken: string, path: string, init?: RequestInit): Promise<Response> {
+  const headers = new Headers(init?.headers);
+  headers.set("Authorization", `Bearer ${await googleAccessToken(refreshToken)}`);
+  return fetch(`${GOOGLE_API}${path}`, { ...init, headers });
+}
+
 /** One request to Google, retried with growing pauses when Google asks to slow down. */
 async function call<T>(
   userId: string,
@@ -69,31 +83,37 @@ async function call<T>(
   path: string,
   init?: RequestInit,
 ): Promise<Outcome<T>> {
-  const res = await withBackoff(
-    () =>
-      callAsAppUser({
-        gatewayBaseUrl: GATEWAY_BASE_URL,
-        connectionAPIKey: key,
-        connectorId: GOOGLE_CALENDAR_ID,
-        path,
-        requiredScopes: GOOGLE_CALENDAR_SCOPES,
-        ...(init ? { init } : {}),
-      }),
-    async (r) =>
-      isRateLimited(
-        r.status,
-        await r
-          .clone()
-          .json()
-          .catch(() => null),
-      ),
-  );
-  if (await appUserConnectionKeyUnknown(res)) {
-    await deleteConnectionKeyForUser(userId, GOOGLE_CALENDAR_ID);
-    await (await admin()).from("google_calendar_channels").delete().eq("user_id", userId);
-    return { state: "disconnected" };
+  let res: Response;
+  try {
+    res = await withBackoff(
+      () => send(key, path, init),
+      async (r) =>
+        isRateLimited(
+          r.status,
+          await r
+            .clone()
+            .json()
+            .catch(() => null),
+        ),
+    );
+    if (res.status === 401) {
+      // The access token in memory may have been revoked early: try once with a new one.
+      forgetGoogleAccessToken(key);
+      res = await send(key, path, init);
+    }
+  } catch (error) {
+    if (error instanceof GoogleAuthError && error.reconnect) {
+      // The refresh token was revoked or expired: the user has to grant access again.
+      await markReconnectRequired(userId, GOOGLE_CALENDAR_ID);
+      return { state: "reconnect" };
+    }
+    console.error(
+      "Google Calendar: request not sent",
+      error instanceof GoogleAuthError ? error.code : error,
+    );
+    return { state: "error" };
   }
-  if (await appUserReconnectRequired(res)) {
+  if (res.status === 401) {
     await markReconnectRequired(userId, GOOGLE_CALENDAR_ID);
     return { state: "reconnect" };
   }
@@ -239,9 +259,10 @@ export async function googleCalendarEvents(
   from: string,
   to: string,
 ): Promise<{ state: GoogleState; events: GoogleEvent[]; flagsChanged: boolean }> {
-  const key = await getConnectionKeyForUser(userId, GOOGLE_CALENDAR_ID);
-  if (!key) return { state: "disconnected", events: [], flagsChanged: false };
-  const result = await fetchEvents(userId, key, from, to);
+  const connection = await getConnectionForUser(userId, GOOGLE_CALENDAR_ID);
+  if (!connection) return { state: "disconnected", events: [], flagsChanged: false };
+  if (!connection.key) return { state: "reconnect", events: [], flagsChanged: false };
+  const result = await fetchEvents(userId, connection.key, from, to);
   if (result.state !== "connected") return { state: result.state, events: [], flagsChanged: false };
   let flagsChanged = false;
   try {
@@ -263,13 +284,7 @@ export async function googleCalendarEvents(
 
 /** The address Google sends its notifications to. */
 export function pushAddress(request: Request): string {
-  const origin = trustedAppOrigin(
-    request.url,
-    request.headers.get("x-forwarded-host"),
-    PREVIEW_ORIGIN,
-    parseTrustedOrigins(process.env["APP_TRUSTED_ORIGINS"]),
-  );
-  return `${origin}${PUSH_PATH}`;
+  return `${appOriginFor(request)}${PUSH_PATH}`;
 }
 
 export function hashPushToken(token: string): string {
@@ -307,8 +322,9 @@ export async function startGoogleWatch(
 ): Promise<boolean> {
   const db = await admin();
   const { data: old } = await db
-    .from("google_calendar_channels")
+    .from(CHANNELS)
     .select("channel_id, resource_id")
+    .eq("app", APP_NAME)
     .eq("user_id", userId)
     .maybeSingle();
 
@@ -330,8 +346,9 @@ export async function startGoogleWatch(
   const expiresMs = Number(created.value.expiration);
   if (!resourceId || !Number.isFinite(expiresMs)) return false;
 
-  const { error } = await db.from("google_calendar_channels").upsert(
+  const { error } = await db.from(CHANNELS).upsert(
     {
+      app: APP_NAME,
       user_id: userId,
       channel_id: channelId,
       resource_id: resourceId,
@@ -341,7 +358,7 @@ export async function startGoogleWatch(
       check_again: false,
       updated_at: new Date().toISOString(),
     },
-    { onConflict: "user_id" },
+    { onConflict: "app,user_id" },
   );
   if (error) {
     console.error("Google Calendar: saving the push channel failed", error.message);
@@ -355,7 +372,8 @@ export async function startGoogleWatch(
 /** Checks the user's future planned blocks against the calendar, in one request range. */
 async function checkFutureBlocks(userId: string): Promise<void> {
   const connection = await getConnectionForUser(userId, GOOGLE_CALENDAR_ID);
-  if (!connection || connection.reconnectRequired) return;
+  if (!connection?.key || connection.reconnectRequired) return;
+  const key = connection.key;
   const db = await admin();
   const now = Date.now();
   const future = () =>
@@ -379,7 +397,7 @@ async function checkFutureBlocks(userId: string): Promise<void> {
   const to = Math.min(Date.parse(lastRow.end_at), from + MAX_RANGE_MS);
   const result = await fetchEvents(
     userId,
-    connection.key,
+    key,
     new Date(from).toISOString(),
     new Date(to).toISOString(),
   );
@@ -399,8 +417,9 @@ async function recheckAfterPush(userId: string): Promise<void> {
   for (let round = 0; round < 3; round++) {
     const stale = new Date(Date.now() - CHECK_STALE_MS).toISOString();
     const { data: claimed, error } = await db
-      .from("google_calendar_channels")
+      .from(CHANNELS)
       .update({ checking_since: new Date().toISOString(), check_again: false })
+      .eq("app", APP_NAME)
       .eq("user_id", userId)
       .or(`checking_since.is.null,checking_since.lt."${stale}"`)
       .select("user_id");
@@ -408,8 +427,9 @@ async function recheckAfterPush(userId: string): Promise<void> {
 
     if (claimed.length === 0) {
       const { data: asked, error: askError } = await db
-        .from("google_calendar_channels")
+        .from(CHANNELS)
         .update({ check_again: true })
+        .eq("app", APP_NAME)
         .eq("user_id", userId)
         .gte("checking_since", stale)
         .select("user_id");
@@ -423,8 +443,9 @@ async function recheckAfterPush(userId: string): Promise<void> {
       await checkFutureBlocks(userId);
     } finally {
       const { data: released } = await db
-        .from("google_calendar_channels")
+        .from(CHANNELS)
         .update({ checking_since: null })
+        .eq("app", APP_NAME)
         .eq("user_id", userId)
         .select("check_again");
       again = released?.[0]?.check_again === true;
@@ -442,8 +463,9 @@ export async function handleGooglePush(input: {
 }): Promise<number> {
   const db = await admin();
   const { data: channel, error } = await db
-    .from("google_calendar_channels")
+    .from(CHANNELS)
     .select("user_id, resource_id, token_hash")
+    .eq("app", APP_NAME)
     .eq("channel_id", input.channelId)
     .maybeSingle();
   if (error) return 503;
@@ -482,8 +504,9 @@ export async function renewGoogleChannels(address: string) {
     lastId = connections[connections.length - 1]?.user_id ?? null;
 
     const { data: channels, error: channelError } = await db
-      .from("google_calendar_channels")
+      .from(CHANNELS)
       .select("user_id")
+      .eq("app", APP_NAME)
       .in(
         "user_id",
         connections.map((c) => c.user_id),
@@ -498,6 +521,7 @@ export async function renewGoogleChannels(address: string) {
       if (result.renewed + result.failed >= MAX_RENEWALS) break pages;
       try {
         const key = decryptConnectionKey(connection.connection_key_ciphertext);
+        if (key.startsWith("lovack_")) continue; // saved by the Lovable version: reconnect first
         const ok = await startGoogleWatch(connection.user_id, key, address);
         if (ok) result.renewed += 1;
         else result.failed += 1;
@@ -510,42 +534,37 @@ export async function renewGoogleChannels(address: string) {
   return result;
 }
 
-/** Unknown keys and revoked/expired grants have no live connection left to end. */
+/** Unknown, revoked or expired grants have no live connection left to end. */
 export function isAlreadyDisconnectedError(error: unknown): boolean {
-  return (
-    error instanceof AppUserDisconnectError &&
-    error.status === 401 &&
-    (error.type === "unknown_connection_api_key" || error.type?.startsWith("credential_") === true)
-  );
+  return error instanceof GoogleAuthError && (error.code === "invalid_token" || error.reconnect);
 }
 
-/** Stops the push channel, ends the connection at the gateway and forgets both. */
+/** Stops the push channel, revokes the grant at Google and forgets both. */
 export async function disconnectGoogleCalendarFor(userId: string): Promise<void> {
   const db = await admin();
   const key = await getConnectionKeyForUser(userId, GOOGLE_CALENDAR_ID);
   const { data: channel } = await db
-    .from("google_calendar_channels")
+    .from(CHANNELS)
     .select("channel_id, resource_id")
+    .eq("app", APP_NAME)
     .eq("user_id", userId)
     .maybeSingle();
   if (key && channel) await stopChannel(userId, key, channel.channel_id, channel.resource_id);
   const { error: channelError } = await db
-    .from("google_calendar_channels")
+    .from(CHANNELS)
     .delete()
+    .eq("app", APP_NAME)
     .eq("user_id", userId);
   if (channelError) throw channelError;
   if (key) {
     try {
-      await disconnectAppUser({
-        gatewayBaseUrl: GATEWAY_BASE_URL,
-        connectionAPIKey: key,
-        connectorId: GOOGLE_CALENDAR_ID,
-      });
+      await revokeGoogleToken(key);
     } catch (error) {
       if (!isAlreadyDisconnectedError(error)) throw error;
     }
-    await deleteConnectionKeyForUser(userId, GOOGLE_CALENDAR_ID);
   }
+  // A key this app cannot use (see appUserConnections.server.ts) is simply forgotten.
+  await deleteConnectionKeyForUser(userId, GOOGLE_CALENDAR_ID);
   // Without a connection no overlap can be known any more.
   const { error } = await db
     .from("time_blocks")

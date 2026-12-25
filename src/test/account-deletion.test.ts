@@ -65,7 +65,7 @@ describe("account deletion when Google disconnect fails", () => {
       expect.any(Error),
     );
     expect(mocks.adminFrom).toHaveBeenCalledWith("app_user_connections");
-    expect(mocks.adminFrom).toHaveBeenCalledWith("google_calendar_channels");
+    expect(mocks.adminFrom).toHaveBeenCalledWith("google_calendar_channels_by_app");
     expect(mocks.deleteUser).toHaveBeenCalledWith("00000000-0000-4000-8000-000000000001");
     log.mockRestore();
   });

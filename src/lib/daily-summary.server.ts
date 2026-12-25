@@ -1,10 +1,18 @@
-import { EmailAPIError } from "@lovable.dev/email-js";
-
 import type { Lang } from "@/i18n";
 import type { DailySummaryProps, SummaryItem } from "@/lib/email-templates/daily-summary";
-import { sendTemplateEmail } from "@/lib/email-templates/send-email";
+import {
+  EmailSendError,
+  emailConfigError,
+  maskEmails,
+  sendTemplateEmail,
+} from "@/lib/email-templates/send-email";
 import { addDays, isPast, summaryDue } from "@/lib/recurrence";
 import { rollMissed } from "@/lib/recurrence-sync";
+import {
+  createUnsubscribeToken,
+  unsubscribeApiUrl,
+  unsubscribePageUrl,
+} from "@/lib/unsubscribe-token";
 
 const PAGE = 500;
 /** Upper bound of emails per hourly run; the rest follow in the next run. */
@@ -35,11 +43,32 @@ function formatDay(lang: Lang, date: string): string {
  * zone and who has not had today's yet. Returns counts only, never personal data.
  */
 export async function runDailySummaries(now: Date, appUrl: string) {
+  const unsubscribeSecret = process.env["UNSUBSCRIBE_SECRET"];
+  if (!unsubscribeSecret) throw new Error("UNSUBSCRIBE_SECRET is not configured");
+  const result = {
+    checked: 0,
+    sent: 0,
+    nothingToSend: 0,
+    failed: 0,
+    rateLimited: false,
+    /** Set when a setting is wrong: the run stopped and recorded nothing as sent. */
+    configError: null as string | null,
+  };
+
+  // A wrong setting would fail every send: stop before anyone's day is touched.
+  const configError = emailConfigError();
+  if (configError) {
+    console.error(`daily summary: email is not configured (${configError.code})`);
+    result.configError = configError.code;
+    return result;
+  }
   const { supabaseAdmin: admin } = await import("@/integrations/supabase/client.server");
-  const result = { checked: 0, sent: 0, nothingToSend: 0, failed: 0, rateLimited: false };
 
   async function markSent(userId: string, day: string) {
-    const { error } = await admin.from("profiles").update({ digest_last_sent: day }).eq("id", userId);
+    const { error } = await admin
+      .from("profiles")
+      .update({ digest_last_sent: day })
+      .eq("id", userId);
     if (error) console.error("daily summary: could not record the send", error.message);
   }
 
@@ -107,9 +136,11 @@ export async function runDailySummaries(now: Date, appUrl: string) {
           continue;
         }
 
+        const token = await createUnsubscribeToken(unsubscribeSecret, profile.id);
         const data: DailySummaryProps = {
           lang,
           appUrl,
+          unsubscribeUrl: unsubscribePageUrl(appUrl, token),
           dateLabel: formatDay(lang, clock.today),
           counts: { overdue: overdue.length, today: today.length, upcoming: upcoming.length },
           overdue: overdue.slice(0, PER_SECTION),
@@ -117,32 +148,41 @@ export async function runDailySummaries(now: Date, appUrl: string) {
           upcoming: upcoming.slice(0, PER_SECTION),
         };
         const key = `daily-summary-${profile.id}-${clock.today}`;
-        let outcome = await sendTemplateEmail("daily-summary", email, {
+        const outcome = await sendTemplateEmail("daily-summary", email, {
           templateData: data,
           idempotencyKey: key,
+          headers: {
+            // One-click unsubscribe from the mail app (RFC 8058).
+            "List-Unsubscribe": `<${unsubscribeApiUrl(appUrl, token)}>`,
+            "List-Unsubscribe-Post": "List-Unsubscribe=One-Click",
+          },
         });
-        if (!outcome.sent && outcome.reason === "link_outside_app") {
-          // A task or list name reads like a web address: send the numbers without the names.
-          outcome = await sendTemplateEmail("daily-summary", email, {
-            templateData: { ...data, overdue: [], today: [], upcoming: [] },
-            idempotencyKey: `${key}-numbers`,
-          });
-        }
         if (outcome.sent) result.sent += 1;
         await markSent(profile.id, clock.today);
       } catch (error) {
-        if (error instanceof EmailAPIError && error.status === 429) {
-          // Over the hourly sending allowance: the rest go out with the next run.
+        if (error instanceof EmailSendError && error.limited) {
+          // Over the sending rate or quota: the rest go out with the next run.
           result.rateLimited = true;
           break pages;
         }
         result.failed += 1;
+        // Code and Resend's explanation, with every e-mail address masked.
         console.error(
           "daily summary: send failed",
-          error instanceof EmailAPIError ? error.code : error instanceof Error ? error.message : error,
+          error instanceof EmailSendError
+            ? `${error.code}: ${maskEmails(error.message)}`
+            : error instanceof Error
+              ? maskEmails(error.message)
+              : error,
         );
+        if (error instanceof EmailSendError && error.config) {
+          // A wrong setting fails every send the same way: stop, record nothing as sent,
+          // so today's summaries still go out in the first run after the fix.
+          result.configError = error.code;
+          break pages;
+        }
         // A refusal that will not change is not tried again every hour.
-        if (error instanceof EmailAPIError && !error.retryable) {
+        if (error instanceof EmailSendError && !error.retryable) {
           await markSent(profile.id, clock.today);
         }
       }

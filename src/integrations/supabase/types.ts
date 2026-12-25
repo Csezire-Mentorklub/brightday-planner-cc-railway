@@ -98,6 +98,54 @@ export type Database = {
           },
         ]
       }
+      google_calendar_channels_by_app: {
+        Row: {
+          app: string
+          channel_id: string
+          check_again: boolean
+          checking_since: string | null
+          created_at: string
+          expires_at: string
+          resource_id: string
+          token_hash: string
+          updated_at: string
+          user_id: string
+        }
+        ComputedFields: never
+        Insert: {
+          app: string
+          channel_id: string
+          check_again?: boolean
+          checking_since?: string | null
+          created_at?: string
+          expires_at: string
+          resource_id: string
+          token_hash: string
+          updated_at?: string
+          user_id: string
+        }
+        Update: {
+          app?: string
+          channel_id?: string
+          check_again?: boolean
+          checking_since?: string | null
+          created_at?: string
+          expires_at?: string
+          resource_id?: string
+          token_hash?: string
+          updated_at?: string
+          user_id?: string
+        }
+        Relationships: [
+          {
+            foreignKeyName: "google_calendar_channels_by_app_user_id_fkey"
+            columns: ["user_id"]
+            isOneToOne: false
+            referencedRelation: "profiles"
+            referencedColumns: ["id"]
+          },
+        ]
+      }
       lists: {
         Row: {
           color: string

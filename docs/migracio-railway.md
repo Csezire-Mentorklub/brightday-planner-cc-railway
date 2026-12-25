@@ -1,16 +1,63 @@
-# Migrációs terv: Railway + közös Supabase
+# Migráció: Railway + közös Supabase
+
+**Állapot: a kód kész (2026-12-25), a Railway-telepítés folyamatban.**
 
 Cél: az alkalmazás a Railway-en fut Bunnal, egy állandóan futó szerverként. Az
 adatbázis és a bejelentkezés marad a közös Supabase-projektben
 (`brightday-planner-cc`, `ggsibgcxpahrumoaietp`). A Lovable-től semmi nem függ.
 
 Tesztváltozat: `brightday-planner-cc-railway` repó. Kiinduló állapot: a
-`brightday-planner-cc` `main` ága, 2026-12-25.
+`brightday-planner-cc` `main` ága (`daaaeb4`), erre jött át a Vercel-változat
+két commitja (`727981c`, `170aaea`), és erre épülnek a Railway-módosítások.
 
 Kapcsolódó tervek:
 - [Vercel-változat](migracio-vercel.md): az e-mail-küldő cseréje és a Google
   Naptár saját OAuth-ja ugyanúgy megy, ezekre a lépésekre ez a terv visszautal;
 - [Railway + saját adatbázis](migracio-railwaydb.md).
+
+## Döntések (2026-12-25)
+
+1. **Ütemezés:** ez a változat egyelőre **nem ütemez**. A napi levelet a
+   Vercel-változat `pg_cron`-feladata küldi. A trigger-szkript kész; a Railway
+   cron szolgáltatások csak akkor jönnek létre, ha a Vercel feladatai leállnak.
+2. **Google Naptár:** megmarad, saját OAuth-klienssel, **sémaváltozással**:
+   - a kapcsolat az `app_user_connections` táblában `google_calendar_railway`
+     azonosítóval van (a Vercelé `google_calendar`);
+   - a push-csatornák az új `google_calendar_channels_by_app` táblában
+     vannak, `app = 'railway'` jelöléssel (migráció
+     `0013_google_calendar_channels_by_app.sql`, felvive);
+   - a régi `google_calendar_channels` táblát és a Vercel-kódot ez nem
+     érinti, így a két változat ugyanazzal a Google-fiókkal is összeköthető.
+3. **Cím:** a Railway által adott `<szolgáltatás>.up.railway.app`.
+4. **E-mail:** Resend, ugyanaz a fiók, de **külön API-kulcs** ehhez a
+   változathoz.
+5. **Nitro preset:** `node-server` (a Bun futtatja: `bun run start`), nem a
+   `bun` preset. Ez a gyakrabban használt, kipróbált út.
+
+## Ami elkészült a kódban
+
+- `vite.config.ts`: a Vercel-változaté, `nitro({ preset: "node-server" })`.
+- `package.json`: `start` (`bun .output/server/index.mjs`) és `trigger-job`.
+- `src/i18n/index.ts`: a `navigator.language` csak a `browserLanguage()`
+  függvényen át olvasódik; hiányzó érték nem töri el a szerveroldali
+  előállítást (teszt: `src/test/i18n.test.ts`). A helyi preload-shim nem kell.
+- `src/routes/api/public/health.ts`: `GET` → `200 ok`, adat nélkül.
+- `scripts/trigger-job.ts`: `POST` a `JOB_URL`-re `Bearer $CRON_SECRET`-tel,
+  hibánál nem nullás kilépési kód.
+- `src/lib/app-origin.ts`: megbízható cím a `SITE_URL`, az
+  `APP_TRUSTED_ORIGINS` és a Railway `RAILWAY_PUBLIC_DOMAIN`-je; localhost
+  csak a Railway-en kívül (`RAILWAY_ENVIRONMENT_ID` / `RAILWAY_PROJECT_ID`).
+- Google Naptár: lásd a 2. döntést (`google-calendar.server.ts`,
+  `account.functions.ts`, `types.ts`).
+- Migrációk: a `0012` (Pages) másolata a sorszámok miatt, és az új `0013`.
+- Ellenőrizve: 145 teszt zöld (`app-routing.test.tsx` a munka előtt is
+  hibás volt), `tsc` hibátlan. A teljes build NTFS-meghajtón lefut, és a
+  `bun run start` shim nélkül kiszolgálja az oldalakat; a healthcheck 200, a
+  biztonsági fejlécek megvannak. A P: meghajtón (exFAT) a Nitro utolsó
+  lépése továbbra is elbukik (`EISDIR`).
+
+A lenti eredeti terv a háttér miatt marad; ahol eltér, a fenti döntések
+érvényesek.
 
 ---
 

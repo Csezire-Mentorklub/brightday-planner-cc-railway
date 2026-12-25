@@ -23,7 +23,21 @@ function detect(): Lang {
   } catch {
     // storage unavailable: fall through to the browser language
   }
-  return navigator.language.toLowerCase().startsWith("hu") ? "hu" : "en";
+  const language = browserLanguage();
+  if (!language) return "hu";
+  return language.startsWith("hu") ? "hu" : "en";
+}
+
+/**
+ * The browser's language in lower case, or "" when there is none. Bun's server-side
+ * `navigator` exists but has no `language`, so it is never read directly.
+ */
+export function browserLanguage(
+  nav: { language?: unknown } | undefined = typeof navigator === "undefined"
+    ? undefined
+    : navigator,
+): string {
+  return typeof nav?.language === "string" ? nav.language.toLowerCase() : "";
 }
 
 function getSnapshot(): Lang {
@@ -84,11 +98,9 @@ export function weekdayNameWith(locale: string, day: number, style: "short" | "l
 }
 
 /** The locale used for dates and times: follows the chosen language. */
-function localeFor(lang: Lang): string {
+export function localeFor(lang: Lang): string {
   if (lang === "hu") return "hu-HU";
-  if (typeof navigator !== "undefined" && navigator.language.toLowerCase().startsWith("en")) {
-    return navigator.language;
-  }
+  if (browserLanguage().startsWith("en")) return navigator.language;
   return "en-GB";
 }
 
