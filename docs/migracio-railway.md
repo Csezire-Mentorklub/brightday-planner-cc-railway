@@ -1,6 +1,14 @@
 # Migráció: Railway + közös Supabase
 
-**Állapot: a kód kész (2026-12-25), a Railway-telepítés folyamatban.**
+**Állapot: elkészült, élesben fut (2026-12-25).**
+
+| | |
+| --- | --- |
+| Repó | `Csezire-Mentorklub/brightday-planner-cc-railway` (privát) |
+| Cím | https://brightday-planner-cc-railway-sb.up.railway.app |
+| Railway-szolgáltatás | `brightday-planner-cc-railway-sb` (próbaidő) |
+| Commitok | `5101a8b` (migráció), `558c22d` (https a Railway proxyja mögött) |
+| Adatbázis | a közös `brightday-planner-cc` Supabase-projekt (`ggsibgcxpahrumoaietp`) |
 
 Cél: az alkalmazás a Railway-en fut Bunnal, egy állandóan futó szerverként. Az
 adatbázis és a bejelentkezés marad a közös Supabase-projektben
@@ -56,7 +64,66 @@ Kapcsolódó tervek:
   biztonsági fejlécek megvannak. A P: meghajtón (exFAT) a Nitro utolsó
   lépése továbbra is elbukik (`EISDIR`).
 
-A lenti eredeti terv a háttér miatt marad; ahol eltér, a fenti döntések
+## Külső beállítások (elvégezve)
+
+1. **Railway:** New Project → Deploy from GitHub repo; a Railway GitHub-appja
+   a `Csezire-Mentorklub` szervezetben csak ehhez a repóhoz kapott
+   hozzáférést. A Railpack magától Bunt használt; a start a `bun run start`.
+2. **Networking:** Generate Domain (8080-as port), Healthcheck Path:
+   `/api/public/health`.
+3. **Változók:** `VITE_SUPABASE_URL`, `VITE_SUPABASE_PUBLISHABLE_KEY`,
+   `SUPABASE_URL`, `SUPABASE_PUBLISHABLE_KEY`, `SUPABASE_SERVICE_ROLE_KEY`,
+   `SITE_URL`, `PORT=8080`, `CRON_SECRET`, `UNSUBSCRIBE_SECRET`,
+   `APP_USER_CONNECTION_KEY_SECRET` (a három titok új, nem a Vercelé),
+   `RESEND_API_KEY` (külön `brightday-railway` kulcs, Sending access),
+   `EMAIL_FROM=onboarding@resend.dev`, `GOOGLE_CLIENT_ID`,
+   `GOOGLE_CLIENT_SECRET`.
+4. **Supabase → URL Configuration → Redirect URLs:**
+   `https://brightday-planner-cc-railway-sb.up.railway.app/**`. A Site URL
+   nem változott.
+5. **Google Cloud:** új Web application kliens (`brightday-railway`), ugyanabban
+   a projektben, mint a `brightday-vercel`. JavaScript origin: a Railway-cím;
+   redirect URI: `<cím>/api/oauth/google/return` (és a localhost-os). A
+   Calendar API, a jogosultság és a tesztfelhasználó már megvolt.
+
+## Élesben kipróbálva
+
+- healthcheck 200; http → https (301); HSTS, CSP, X-Frame-Options megvan;
+  `.env`, `.env.local`, `.git/config` 404; a cron-útvonal titok nélkül 401;
+- belépés jelszóval és Google-lel, feladat létrehozása és kipipálása;
+- Google Naptár összekötése, az események látszanak; az adatbázisban a
+  Railway kapcsolata (`google_calendar_railway`) és csatornája (új tábla)
+  külön sorban van, a Vercelé érintetlen.
+- Napi levél innen nem megy (nincs ütemezve, lásd 1. döntés).
+
+## Menet közben kiderült
+
+- **https a proxy mögött:** a Railway a TLS-t a saját proxyján zárja le, és
+  a Node-szerver (srvx) alapból nem bízik az `X-Forwarded-Proto` fejlécben,
+  ezért a kérés címe `http://…` lett. Az `app-origin` csak https-címet fogad
+  el, így a Google Naptár összekötése „nem sikerült” hibát adott. Javítás
+  (`558c22d`): a Railway-en az `X-Forwarded-Proto: https` https-re emeli a
+  címet; az eredménynek ezután is a saját címek egyikének kell lennie.
+- **Tömörítés:** a Railway nem tömöríti a válaszokat (nincs
+  `content-encoding`). Kis forgalomnál nem gond; kell, akkor CDN elé.
+- **Migráció sorszáma:** a közös adatbázisban a `0012` már a Pages-változaté
+  volt, ezért lett `0013`. Új migráció előtt az alkalmazott migrációk listáját
+  kell megnézni, nem csak a saját repót.
+- **Helyi build a P: meghajtón:** ugyanaz, mint a Vercelnél (`EISDIR`); NTFS-
+  meghajtón lévő másolatban a teljes build és a `bun run start` hibátlan.
+
+## Hátralévő teendők
+
+- Ütemezés: ha ez a változat küldje a napi levelet, előbb a Vercel
+  `pg_cron`-feladatait kell leállítani, utána két Railway cron szolgáltatás
+  (`bun run trigger-job`, `JOB_URL`, `${{brightday-planner-cc-railway-sb.CRON_SECRET}}`).
+  Addig a Railway-kapcsolat push-csatornáját semmi nem újítja meg: 7 nap
+  után lejár, és a naptár ütközésjelzése csak az újrakapcsolásig frissül.
+- Railway Hobby-csomag a próbaidő lejárta előtt, ha tartósan kell.
+- Ugyanazok, mint a Vercelnél: saját domain a Resendben, a Google-app
+  ellenőriztetése, jelszószabályok és CAPTCHA, szigorúbb CSP.
+
+A lenti eredeti terv a háttér miatt marad; ahol eltér, a fenti részek
 érvényesek.
 
 ---
