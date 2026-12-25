@@ -74,7 +74,22 @@ export function trustedAppOrigin(
   throw new Error("This address is not one of the app's own addresses.");
 }
 
+/**
+ * The address the visitor used. On Railway, HTTPS ends at Railway's proxy, and the server
+ * sees the request as http://; the proxy names the visitor's scheme in X-Forwarded-Proto.
+ * Only an upgrade to https is taken from it, and the result must still be one of the app's
+ * own addresses, so a forged header cannot name another site.
+ */
+export function visitorRequestUrl(request: Request, env: Env = process.env): string {
+  const url = new URL(request.url);
+  const forwarded = request.headers.get("x-forwarded-proto")?.split(",")[0]?.trim();
+  if (onRailway(env) && url.protocol === "http:" && forwarded === "https") {
+    url.protocol = "https:";
+  }
+  return url.toString();
+}
+
 /** The app's own address for an incoming request, from this deployment's settings. */
 export function appOriginFor(request: Request, env: Env = process.env): string {
-  return trustedAppOrigin(request.url, appTrustedOrigins(env), !onRailway(env));
+  return trustedAppOrigin(visitorRequestUrl(request, env), appTrustedOrigins(env), !onRailway(env));
 }

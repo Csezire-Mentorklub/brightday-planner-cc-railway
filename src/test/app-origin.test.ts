@@ -25,7 +25,9 @@ describe("the app's own addresses", () => {
         RAILWAY_PUBLIC_DOMAIN: "brightday-production.up.railway.app",
       }),
     ).toEqual([SITE, "https://teendok.hu", "https://brightday-production.up.railway.app"]);
-    expect(appTrustedOrigins({ RAILWAY_PUBLIC_DOMAIN: "brightday.up.railway.app" })).toEqual([SITE]);
+    expect(appTrustedOrigins({ RAILWAY_PUBLIC_DOMAIN: "brightday.up.railway.app" })).toEqual([
+      SITE,
+    ]);
     expect(appTrustedOrigins({})).toEqual([]);
   });
 
@@ -36,7 +38,9 @@ describe("the app's own addresses", () => {
     expect(isTrustedAppOrigin("https://teendok.hu/path", trusted)).toBe(false);
     expect(isTrustedAppOrigin("http://brightday.up.railway.app", trusted)).toBe(false);
     expect(isTrustedAppOrigin("https://other.up.railway.app", trusted)).toBe(false);
-    expect(isTrustedAppOrigin("https://brightday.up.railway.app.evil.example", trusted)).toBe(false);
+    expect(isTrustedAppOrigin("https://brightday.up.railway.app.evil.example", trusted)).toBe(
+      false,
+    );
   });
 });
 
@@ -66,8 +70,37 @@ describe("the return address handed to Google sign-in", () => {
   it("reads the setting of the running deployment", () => {
     const request = new Request(`${SITE}/_serverFn/x`);
     expect(appOriginFor(request, { SITE_URL: SITE, RAILWAY_ENVIRONMENT_ID: "env-1" })).toBe(SITE);
-    expect(() => appOriginFor(new Request("http://localhost:8080/x"), { RAILWAY_PROJECT_ID: "p-1" })).toThrow();
+    expect(() =>
+      appOriginFor(new Request("http://localhost:8080/x"), { RAILWAY_PROJECT_ID: "p-1" }),
+    ).toThrow();
     expect(appOriginFor(new Request("http://localhost:8080/x"), {})).toBe("http://localhost:8080");
+  });
+});
+
+describe("a request behind Railway's proxy", () => {
+  const env = { SITE_URL: SITE, RAILWAY_ENVIRONMENT_ID: "env-1" };
+  const behindProxy = (url: string, proto?: string) =>
+    new Request(url, proto ? { headers: { "x-forwarded-proto": proto } } : {});
+
+  it("is the visitor's https address when the proxy says so", () => {
+    expect(appOriginFor(behindProxy("http://brightday.up.railway.app/x", "https"), env)).toBe(SITE);
+  });
+
+  it("stays refused without the proxy's https header", () => {
+    expect(() => appOriginFor(behindProxy("http://brightday.up.railway.app/x"), env)).toThrow();
+    expect(() =>
+      appOriginFor(behindProxy("http://brightday.up.railway.app/x", "http"), env),
+    ).toThrow();
+  });
+
+  it("cannot name another site with a forged header", () => {
+    expect(() => appOriginFor(behindProxy("http://evil.example/x", "https"), env)).toThrow();
+  });
+
+  it("is not upgraded off Railway", () => {
+    expect(() =>
+      appOriginFor(behindProxy("http://brightday.up.railway.app/x", "https"), { SITE_URL: SITE }),
+    ).toThrow();
   });
 });
 
